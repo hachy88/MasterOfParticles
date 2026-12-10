@@ -1,0 +1,733 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GPGPU Particles - Color Preserved Convergence</title>
+    <script type="importmap">
+    {
+      "imports": {
+        "stats.js": "https://esm.sh/stats.js",
+        "lil-gui": "https://esm.sh/lil-gui",
+        "simplex-noise": "https://esm.sh/simplex-noise",
+        "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.9/+esm"
+      }
+    }
+    </script>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; }
+        canvas { display: block; }
+        #video { display: none; }
+    </style>
+</head>
+<body>
+    <video id="video" autoplay playsinline></video>
+    <canvas id="canvas"></canvas>
+    <script type="module">
+        import Stats from "stats.js";
+        import { GUI } from "lil-gui";
+        import { createNoise2D } from "simplex-noise";
+        import { HandLandmarker, FilesetResolver } from "@mediapipe/tasks-vision";
+
+        class UIManager {
+            constructor(stats, gui, initiallyVisible = false) {
+                this.stats = stats;
+                this.gui = gui;
+                this.isVisible = initiallyVisible;
+
+                this.init();
+            }
+
+            init() {
+                this.apply();
+                window.addEventListener("keydown", (event) => this.handleKeyDown(event));
+            }
+
+            handleKeyDown(event) {
+                if (event.target && ["INPUT", "TEXTAREA"].includes(event.target.tagName)) {
+                    return;
+                }
+
+                if (event.code === "KeyH") {
+                    this.toggle();
+                }
+            }
+
+            toggle() {
+                this.isVisible = !this.isVisible;
+                this.apply();
+            }
+
+            setVisible(visible) {
+                this.isVisible = visible;
+                this.apply();
+            }
+
+            apply() {
+                const displayStyle = this.isVisible ? "" : "none";
+                if (this.stats && this.stats.dom) {
+                    this.stats.dom.style.display = displayStyle;
+                }
+                if (this.gui) {
+                    if (this.isVisible) {
+                        this.gui.show();
+                    } else {
+                        this.gui.hide();
+                    }
+                }
+            }
+
+            updateStats() {
+                if (this.isVisible && this.stats) {
+                    this.stats.update();
+                }
+            }
+        }
+
+        const GLUtils = {
+            createShader(gl, type, source) {
+                const shader = gl.createShader(type);
+                gl.shaderSource(shader, source);
+                gl.compileShader(shader);
+                if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+                    throw new Error(gl.getShaderInfoLog(shader));
+                }
+                return shader;
+            },
+            createProgram(gl, vsSource, fsSource, transformFeedbackVaryings = null) {
+                const vs = this.createShader(gl, gl.VERTEX_SHADER, vsSource);
+                const fs = this.createShader(gl, gl.FRAGMENT_SHADER, fsSource);
+                const program = gl.createProgram();
+                gl.attachShader(program, vs);
+                gl.attachShader(program, fs);
+                if (transformFeedbackVaryings) {
+                    gl.transformFeedbackVaryings(program, transformFeedbackVaryings, gl.SEPARATE_ATTRIBS);
+                }
+                gl.linkProgram(program);
+                if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+                    throw new Error(gl.getProgramInfoLog(program));
+                }
+                return program;
+            }
+        };
+
+        const Shaders = {
+            updateVS: `#version 300 es
+        precision highp float;
+        in vec2 a_position;
+        in vec2 a_velocity;
+        in float a_random;
+
+        out vec2 v_position;
+        out vec2 v_velocity;
+
+        uniform sampler2D u_forceMap;
+        uniform vec2 u_resolution;
+        uniform vec2 u_mouse;
+        uniform float u_mouseRadius;
+        uniform float u_mouseForce;
+        uniform float u_damping;
+        
+        uniform int u_interactionMode; 
+        uniform float u_spiralForce;
+        uniform float u_spiralRotation;
+
+        void main() {
+          vec2 pos = a_position;
+          vec2 vel = a_velocity;
+
+          vec2 uv = pos / u_resolution;
+          vec2 force = texture(u_forceMap, uv).xy;
+
+          vel = vel * u_damping + force * a_random;
+
+          if (u_mouseRadius > 1.0) {
+            vec2 dx = pos - u_mouse;
+            float distSq = dot(dx, dx);
+            float radiusSq = u_mouseRadius * u_mouseRadius;
+            
+            if (distSq < radiusSq) {
+              float invDist = inversesqrt(distSq);
+              float dist = distSq * invDist;
+              float normDist = dist / u_mouseRadius;
+              vec2 dir = dx * invDist;
+              
+              if (u_interactionMode == 0) {
+                float f = (1.0 - normDist * 2.0) * u_mouseForce;
+                vel += dir * f;
+              } else if (u_interactionMode == 1) {
+                float f = (1.0 - normDist); 
+                vec2 spiralVel = (-dir * u_spiralForce) + (vec2(-dir.y, dir.x) * u_spiralRotation);
+                vel += spiralVel * f * a_random;
+              }
+            }
+          }
+
+          pos += vel;
+
+          if (pos.x < 0.0) pos.x += u_resolution.x;
+          if (pos.x >= u_resolution.x) pos.x -= u_resolution.x;
+          if (pos.y < 0.0) pos.y += u_resolution.y;
+          if (pos.y >= u_resolution.y) pos.y -= u_resolution.y;
+
+          v_position = pos;
+          v_velocity = vel;
+        }
+      `,
+            updateFS: `#version 300 es\n void main() {}`,
+            renderVS: `#version 300 es
+        in vec2 a_position;
+        uniform vec2 u_resolution;
+        uniform float u_pointSize;
+        void main() {
+          vec2 clipSpace = (a_position / u_resolution) * 2.0 - 1.0;
+          gl_Position = vec4(clipSpace * vec2(1.0, -1.0), 0.0, 1.0);
+          gl_PointSize = u_pointSize;
+        }
+      `,
+            renderFS: `#version 300 es
+        precision mediump float;
+        uniform vec3 u_color;
+        uniform float u_particleAlpha;
+        out vec4 fragColor;
+        void main() { 
+          vec2 coord = gl_PointCoord - vec2(0.5);
+          float distSq = dot(coord, coord);
+          if (distSq > 0.25) discard;
+          float dist = sqrt(distSq);
+          float falloff = smoothstep(0.5, 0.05, dist);
+          fragColor = vec4(u_color, u_particleAlpha * falloff); 
+        }
+      `,
+            bgVS: `#version 300 es
+        layout(location = 0) in vec2 a_position;
+        uniform vec2 u_bgScale;
+        out vec2 v_uv;
+        void main() {
+          v_uv = vec2((1.0 - a_position.x) * 0.5, (1.0 - a_position.y) * 0.5);
+          gl_Position = vec4(a_position * u_bgScale, 0.0, 1.0);
+        }
+      `,
+            bgFS: `#version 300 es
+        precision mediump float;
+        in vec2 v_uv;
+        uniform sampler2D u_videoTexture;
+        uniform float u_maskAlpha;
+        out vec4 fragColor;
+        void main() {
+          vec4 tex = texture(u_videoTexture, v_uv);
+          fragColor = vec4(tex.rgb * (1.0 - u_maskAlpha), tex.a);
+        }
+      `
+        };
+
+        class HandTracker {
+            constructor() {
+                this.handLandmarker = null;
+                this.video = document.getElementById("video");
+                this.lastVideoTime = -1;
+                this.targetX = 0;
+                this.targetY = 0;
+                this.targetScale = 0;
+                this.isActive = false;
+                this.interactionMode = 0;
+            }
+
+            async initialize() {
+                const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.9/wasm");
+                this.handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                    baseOptions: {
+                        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+                        delegate: "GPU"
+                    },
+                    runningMode: "VIDEO",
+                    numHands: 1
+                });
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { width: 1280, height: 720, facingMode: "user" }, 
+                    audio: false 
+                });
+                this.video.srcObject = stream;
+                return new Promise(resolve => { 
+                    this.video.onloadedmetadata = () => { 
+                        this.video.play(); 
+                        resolve(); 
+                    }; 
+                });
+            }
+
+            _isFingerExtended(landmarks, tipIdx, pipIdx, wristIdx = 0) {
+                const p1 = landmarks[tipIdx];
+                const p2 = landmarks[pipIdx];
+                const w = landmarks[wristIdx];
+                
+                const d1x = p1.x - w.x;
+                const d1y = p1.y - w.y;
+                const d1z = p1.z - w.z;
+                
+                const d2x = p2.x - w.x;
+                const d2y = p2.y - w.y;
+                const d2z = p2.z - w.z;
+
+                return (d1x * d1x + d1y * d1y + d1z * d1z) > (d2x * d2x + d2y * d2y + d2z * d2z);
+            }
+
+            detect(fitWidth, fitHeight, offsetX, offsetY) {
+                if (!this.handLandmarker || this.video.readyState !== 4) return;
+                if (this.video.currentTime !== this.lastVideoTime) {
+                    this.lastVideoTime = this.video.currentTime;
+                    const results = this.handLandmarker.detectForVideo(this.video, performance.now());
+
+                    if (results.landmarks && results.landmarks.length > 0) {
+                        const landmarks = results.landmarks[0];
+                        const indexExt = this._isFingerExtended(landmarks, 8, 6);
+                        const middleExt = this._isFingerExtended(landmarks, 12, 10);
+                        const ringExt = this._isFingerExtended(landmarks, 16, 14);
+                        const pinkyExt = this._isFingerExtended(landmarks, 20, 18);
+                        const isPointing = indexExt && !middleExt && !ringExt && !pinkyExt;
+
+                        if (isPointing) {
+                            this.interactionMode = 1;
+                            const indexTip = landmarks[8];
+                            this.targetX = offsetX + (1.0 - indexTip.x) * fitWidth;
+                            this.targetY = offsetY + indexTip.y * fitHeight;
+                            const dx = (landmarks[8].x - landmarks[0].x) * fitWidth;
+                            const dy = (landmarks[8].y - landmarks[0].y) * fitHeight;
+                            this.targetScale = Math.sqrt(dx * dx + dy * dy) * 2.0;
+                        } else {
+                            this.interactionMode = 0;
+                            const centerNode = landmarks[9];
+                            this.targetX = offsetX + (1.0 - centerNode.x) * fitWidth;
+                            this.targetY = offsetY + centerNode.y * fitHeight;
+                            const thumbTip = landmarks[4];
+                            const pinkyTip = landmarks[20];
+                            const dx = (thumbTip.x - pinkyTip.x) * fitWidth;
+                            const dy = (thumbTip.y - pinkyTip.y) * fitHeight;
+                            this.targetScale = Math.sqrt(dx * dx + dy * dy);
+                        }
+                        this.isActive = true;
+                    } else {
+                        this.isActive = false;
+                        this.targetScale = 0;
+                    }
+                }
+            }
+        }
+
+        class WebGLParticleSystem {
+            constructor(canvas, config, handTracker, uiManager) {
+                this.canvas = canvas;
+                this.config = config;
+                this.handTracker = handTracker;
+                this.uiManager = uiManager;
+                this.gl = canvas.getContext("webgl2", { preserveDrawingBuffer: false, powerPreference: "high-performance" });
+                if (!this.gl) throw new Error("WebGL 2.0 is not supported");
+
+                this.width = 0; this.height = 0;
+                this.forceMapWidth = 0; this.forceMapHeight = 0;
+                this.noiseSeed = Math.random();
+                this.frameCount = 0;
+                this.smoothedMouseX = 0; this.smoothedMouseY = 0; this.smoothedRadius = 0;
+                this.currentColor = [0.2, 0.8, 1.0]; this.targetColor = [0.2, 0.8, 1.0];
+
+                this.lastVideoTextureTime = -1;
+                this.videoTextureInitialized = false;
+                this.videoWidth = 0;
+                this.videoHeight = 0;
+
+                // 投影・幾何キャッシュ
+                this.scaleX = 1.0;
+                this.scaleY = 1.0;
+                this.fitWidth = 0;
+                this.fitHeight = 0;
+                this.offsetX = 0;
+                this.offsetY = 0;
+
+                // アニメーション用バインド関数の事前生成（Zero-Allocation）
+                this._boundAnimate = (time) => this.animate(time);
+
+                this.initWebGL();
+                this.handleResize();
+                window.addEventListener("resize", () => this.handleResize());
+                setInterval(() => this.updateTargetColor(), this.config.colorUpdateInterval);
+            }
+
+            initWebGL() {
+                const gl = this.gl;
+                this.updateProgram = GLUtils.createProgram(gl, Shaders.updateVS, Shaders.updateFS, ["v_position", "v_velocity"]);
+                this.renderProgram = GLUtils.createProgram(gl, Shaders.renderVS, Shaders.renderFS);
+                this.bgProgram = GLUtils.createProgram(gl, Shaders.bgVS, Shaders.bgFS);
+
+                this.locs = {
+                    update: {
+                        u_resolution: gl.getUniformLocation(this.updateProgram, "u_resolution"),
+                        u_mouse: gl.getUniformLocation(this.updateProgram, "u_mouse"),
+                        u_mouseRadius: gl.getUniformLocation(this.updateProgram, "u_mouseRadius"),
+                        u_mouseForce: gl.getUniformLocation(this.updateProgram, "u_mouseForce"),
+                        u_damping: gl.getUniformLocation(this.updateProgram, "u_damping"),
+                        u_interactionMode: gl.getUniformLocation(this.updateProgram, "u_interactionMode"),
+                        u_spiralForce: gl.getUniformLocation(this.updateProgram, "u_spiralForce"),
+                        u_spiralRotation: gl.getUniformLocation(this.updateProgram, "u_spiralRotation")
+                    },
+                    render: {
+                        u_resolution: gl.getUniformLocation(this.renderProgram, "u_resolution"),
+                        u_color: gl.getUniformLocation(this.renderProgram, "u_color"),
+                        u_pointSize: gl.getUniformLocation(this.renderProgram, "u_pointSize"),
+                        u_particleAlpha: gl.getUniformLocation(this.renderProgram, "u_particleAlpha")
+                    },
+                    bg: {
+                        u_bgScale: gl.getUniformLocation(this.bgProgram, "u_bgScale"),
+                        u_maskAlpha: gl.getUniformLocation(this.bgProgram, "u_maskAlpha")
+                    }
+                };
+
+                gl.useProgram(this.bgProgram);
+                gl.uniform1i(gl.getUniformLocation(this.bgProgram, "u_videoTexture"), 0);
+
+                gl.useProgram(this.updateProgram);
+                gl.uniform1i(gl.getUniformLocation(this.updateProgram, "u_forceMap"), 1);
+
+                this.quadVao = gl.createVertexArray();
+                gl.bindVertexArray(this.quadVao);
+                const quadBuffer = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
+                gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+                    -1, -1,  1, -1, -1,  1,
+                    -1,  1,  1, -1,  1,  1
+                ]), gl.STATIC_DRAW);
+                
+                gl.enableVertexAttribArray(0);
+                gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+                gl.bindVertexArray(null);
+
+                this.videoTexture = gl.createTexture();
+                gl.activeTexture(gl.TEXTURE0);
+                gl.bindTexture(gl.TEXTURE_2D, this.videoTexture);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+                this.forceTexture = gl.createTexture();
+                gl.activeTexture(gl.TEXTURE1);
+                gl.bindTexture(gl.TEXTURE_2D, this.forceTexture);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+                this.initParticles();
+            }
+
+            initParticles() {
+                const gl = this.gl;
+                const count = this.config.particleCount;
+
+                if (this.buffers) {
+                    gl.deleteBuffer(this.buffers.rnd);
+                    for (let i = 0; i < 2; i++) {
+                        gl.deleteBuffer(this.buffers.pos[i]);
+                        gl.deleteBuffer(this.buffers.vel[i]);
+                        gl.deleteVertexArray(this.vaos[i]);
+                        gl.deleteTransformFeedback(this.tfbs[i]);
+                    }
+                }
+
+                const positions = new Float32Array(count * 2);
+                const velocities = new Float32Array(count * 2);
+                const randoms = new Float32Array(count);
+
+                for (let i = 0; i < count; i++) {
+                    positions[i * 2] = Math.random() * (this.width || 1000);
+                    positions[i * 2 + 1] = Math.random() * (this.height || 1000);
+                    velocities[i * 2] = 0; 
+                    velocities[i * 2 + 1] = 0;
+                    randoms[i] = (Math.random() * 0.2 + 0.9) * this.config.forceMultiplier;
+                }
+
+                this.buffers = { 
+                    pos: [gl.createBuffer(), gl.createBuffer()], 
+                    vel: [gl.createBuffer(), gl.createBuffer()], 
+                    rnd: gl.createBuffer() 
+                };
+                gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.rnd);
+                gl.bufferData(gl.ARRAY_BUFFER, randoms, gl.STATIC_DRAW);
+
+                for (let i = 0; i < 2; i++) {
+                    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.pos[i]);
+                    gl.bufferData(gl.ARRAY_BUFFER, positions, gl.DYNAMIC_DRAW);
+                    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.vel[i]);
+                    gl.bufferData(gl.ARRAY_BUFFER, velocities, gl.DYNAMIC_DRAW);
+                }
+                gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+                this.vaos = [gl.createVertexArray(), gl.createVertexArray()];
+                this.tfbs = [gl.createTransformFeedback(), gl.createTransformFeedback()];
+
+                const a_posUpdate = gl.getAttribLocation(this.updateProgram, "a_position");
+                const a_velUpdate = gl.getAttribLocation(this.updateProgram, "a_velocity");
+                const a_rndUpdate = gl.getAttribLocation(this.updateProgram, "a_random");
+                const a_posRender = gl.getAttribLocation(this.renderProgram, "a_position");
+
+                for (let i = 0; i < 2; i++) {
+                    gl.bindVertexArray(this.vaos[i]);
+                    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.pos[i]);
+                    gl.enableVertexAttribArray(a_posUpdate);
+                    gl.vertexAttribPointer(a_posUpdate, 2, gl.FLOAT, false, 0, 0);
+                    if (a_posRender !== -1) {
+                        gl.enableVertexAttribArray(a_posRender);
+                        gl.vertexAttribPointer(a_posRender, 2, gl.FLOAT, false, 0, 0);
+                    }
+                    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.vel[i]);
+                    gl.enableVertexAttribArray(a_velUpdate);
+                    gl.vertexAttribPointer(a_velUpdate, 2, gl.FLOAT, false, 0, 0);
+                    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.rnd);
+                    gl.enableVertexAttribArray(a_rndUpdate);
+                    gl.vertexAttribPointer(a_rndUpdate, 1, gl.FLOAT, false, 0, 0);
+
+                    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, this.tfbs[i]);
+                    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, this.buffers.pos[(i + 1) % 2]);
+                    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 1, this.buffers.vel[(i + 1) % 2]);
+                    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
+                }
+                gl.bindVertexArray(null);
+                this.readIdx = 0;
+            }
+
+            updateProjectionMetrics() {
+                const vWidth = this.handTracker.video.videoWidth || 640;
+                const vHeight = this.handTracker.video.videoHeight || 480;
+                const videoAspect = vWidth / vHeight;
+                const canvasAspect = this.width / this.height;
+
+                if (canvasAspect > videoAspect) {
+                    this.scaleX = videoAspect / canvasAspect;
+                    this.scaleY = 1.0;
+                    this.fitWidth = this.height * videoAspect;
+                    this.fitHeight = this.height;
+                    this.offsetX = (this.width - this.fitWidth) * 0.5;
+                    this.offsetY = 0;
+                } else {
+                    this.scaleX = 1.0;
+                    this.scaleY = canvasAspect / videoAspect;
+                    this.fitWidth = this.width;
+                    this.fitHeight = this.width / videoAspect;
+                    this.offsetX = 0;
+                    this.offsetY = (this.height - this.fitHeight) * 0.5;
+                }
+            }
+
+            handleResize() {
+                const dpr = window.devicePixelRatio || 1;
+                this.width = window.innerWidth * dpr; 
+                this.height = window.innerHeight * dpr;
+                this.canvas.width = this.width; 
+                this.canvas.height = this.height;
+                this.canvas.style.width = window.innerWidth + "px"; 
+                this.canvas.style.height = window.innerHeight + "px";
+                this.gl.viewport(0, 0, this.width, this.height);
+                this.forceMapWidth = Math.floor(this.width / 4); 
+                this.forceMapHeight = Math.floor(this.height / 4);
+                this.forceData = new Float32Array(this.forceMapWidth * this.forceMapHeight * 2);
+
+                const gl = this.gl;
+                gl.activeTexture(gl.TEXTURE1);
+                gl.bindTexture(gl.TEXTURE_2D, this.forceTexture);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, this.forceMapWidth, this.forceMapHeight, 0, gl.RG, gl.FLOAT, null);
+
+                this.updateProjectionMetrics();
+                this.changeForces();
+                this.smoothedMouseX = this.width / 2; 
+                this.smoothedMouseY = this.height / 2;
+            }
+
+            updateTargetColor() { 
+                const r = Math.random();
+                const g = Math.random();
+                const b = 1.0;
+                this.targetColor = [r, g, b]; 
+            }
+
+            changeForces() {
+                const createRandom = () => (this.noiseSeed += 0.0001);
+                const noiseX = createNoise2D(createRandom); 
+                const noiseY = createNoise2D(createRandom);
+                const scale = 4 / ((window.devicePixelRatio || 1) * this.config.vortexSize);
+                const fData = this.forceData;
+                const h = this.forceMapHeight;
+                const w = this.forceMapWidth;
+                
+                let idx = 0;
+                for (let y = 0; y < h; y++) {
+                    const yScaled = y * scale;
+                    for (let x = 0; x < w; x++) {
+                        const xScaled = x * scale;
+                        fData[idx++] = noiseX(xScaled, yScaled) * 128;
+                        fData[idx++] = noiseY(xScaled, yScaled) * 128;
+                    }
+                }
+                const gl = this.gl;
+                gl.activeTexture(gl.TEXTURE1);
+                gl.bindTexture(gl.TEXTURE_2D, this.forceTexture);
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RG, gl.FLOAT, fData);
+                this.frameCount = 0;
+            }
+
+            animate(time) {
+                if (this.uiManager) {
+                    this.uiManager.updateStats();
+                }
+                const gl = this.gl;
+                const video = this.handTracker.video;
+
+                // 解像度確定時または動的変化時のみ投影キャッシュを更新
+                if (video.videoWidth > 0 && (this.videoWidth !== video.videoWidth || this.videoHeight !== video.videoHeight)) {
+                    this.videoWidth = video.videoWidth;
+                    this.videoHeight = video.videoHeight;
+                    this.updateProjectionMetrics();
+                }
+
+                this.handTracker.detect(this.fitWidth, this.fitHeight, this.offsetX, this.offsetY);
+
+                let targetX = this.smoothedMouseX;
+                let targetY = this.smoothedMouseY;
+                let targetR = 0;
+
+                if (this.handTracker.isActive) {
+                    targetX = this.handTracker.targetX;
+                    targetY = this.handTracker.targetY;
+                    targetR = (this.handTracker.targetScale / 2.0) * this.config.handRadiusScale;
+                }
+
+                const smoothing = this.config.interactionSmoothing;
+                this.smoothedMouseX += (targetX - this.smoothedMouseX) * smoothing;
+                this.smoothedMouseY += (targetY - this.smoothedMouseY) * smoothing;
+                this.smoothedRadius += (targetR - this.smoothedRadius) * smoothing;
+
+                if (++this.frameCount > this.config.forceUpdateFrequency) {
+                    this.changeForces();
+                }
+
+                const lerp = this.config.colorLerpAmount;
+                this.currentColor[0] += (this.targetColor[0] - this.currentColor[0]) * lerp;
+                this.currentColor[1] += (this.targetColor[1] - this.currentColor[1]) * lerp;
+                this.currentColor[2] += (this.targetColor[2] - this.currentColor[2]) * lerp;
+
+                gl.clearColor(0.0, 0.0, 0.0, 1.0);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+
+                if (video.readyState >= 2 && video.currentTime !== this.lastVideoTextureTime) {
+                    this.lastVideoTextureTime = video.currentTime;
+                    gl.activeTexture(gl.TEXTURE0);
+                    gl.bindTexture(gl.TEXTURE_2D, this.videoTexture);
+                    if (!this.videoTextureInitialized) {
+                        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
+                        this.videoTextureInitialized = true;
+                    } else {
+                        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGB, gl.UNSIGNED_BYTE, video);
+                    }
+                }
+
+                gl.useProgram(this.bgProgram);
+                gl.uniform2f(this.locs.bg.u_bgScale, this.scaleX, this.scaleY);
+                gl.uniform1f(this.locs.bg.u_maskAlpha, this.config.maskAlpha);
+                gl.bindVertexArray(this.quadVao);
+                gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+                gl.useProgram(this.updateProgram);
+                gl.uniform2f(this.locs.update.u_resolution, this.width, this.height);
+                gl.uniform2f(this.locs.update.u_mouse, this.smoothedMouseX, this.smoothedMouseY);
+                gl.uniform1f(this.locs.update.u_mouseRadius, this.smoothedRadius);
+                gl.uniform1f(this.locs.update.u_mouseForce, this.config.mouseForce);
+                gl.uniform1f(this.locs.update.u_damping, this.config.velocityDamping);
+                gl.uniform1i(this.locs.update.u_interactionMode, this.handTracker.interactionMode);
+                gl.uniform1f(this.locs.update.u_spiralForce, this.config.spiralForce);
+                gl.uniform1f(this.locs.update.u_spiralRotation, this.config.spiralRotation);
+
+                gl.bindVertexArray(this.vaos[this.readIdx]);
+                gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, this.tfbs[this.readIdx]);
+                gl.enable(gl.RASTERIZER_DISCARD);
+                gl.beginTransformFeedback(gl.POINTS);
+                gl.drawArrays(gl.POINTS, 0, this.config.particleCount);
+                gl.endTransformFeedback();
+                gl.disable(gl.RASTERIZER_DISCARD);
+
+                gl.enable(gl.BLEND);
+                if (this.config.blendMode === "Additive") {
+                    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+                } else {
+                    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+                }
+
+                gl.useProgram(this.renderProgram);
+                gl.uniform2f(this.locs.render.u_resolution, this.width, this.height);
+                gl.uniform3f(this.locs.render.u_color, this.currentColor[0], this.currentColor[1], this.currentColor[2]);
+                gl.uniform1f(this.locs.render.u_pointSize, this.config.pointSize);
+                gl.uniform1f(this.locs.render.u_particleAlpha, this.config.particleAlpha);
+
+                const writeIdx = (this.readIdx + 1) % 2;
+                gl.bindVertexArray(this.vaos[writeIdx]);
+                gl.drawArrays(gl.POINTS, 0, this.config.particleCount);
+                gl.disable(gl.BLEND);
+                
+                this.readIdx = writeIdx;
+
+                requestAnimationFrame(this._boundAnimate);
+            }
+        }
+
+        window.addEventListener("load", async () => {
+            const stats = new Stats();
+            document.body.appendChild(stats.dom);
+
+            const config = {
+                particleCount: 300000,
+                pointSize: 3.0,
+                particleAlpha: 0.08,
+                blendMode: "Additive",
+                vortexSize: 2000,
+                forceMultiplier: 0.0004,
+                velocityDamping: 0.99,
+                mouseForce: 10,
+                spiralForce: 1000.0,
+                spiralRotation: 50.0,
+                forceUpdateFrequency: 100,
+                colorLerpAmount: 0.01,
+                colorUpdateInterval: 3000,
+                handRadiusScale: 1.0,
+                interactionSmoothing: 0.15,
+                maskAlpha: 0.4
+            };
+
+            const gui = new GUI();
+            gui.add(config, "particleCount", 10000, 1000000, 10000).name("パーティクル数").onFinishChange(() => particleSystem.initParticles());
+            
+            const appearanceFolder = gui.addFolder("Color & Brightness");
+            appearanceFolder.add(config, "particleAlpha", 0.01, 0.5, 0.01).name("光沢強度 (Alpha)");
+            appearanceFolder.add(config, "pointSize", 1.0, 5.0, 1).name("パーティクル径");
+            appearanceFolder.add(config, "blendMode", ["Additive", "AlphaBlend"]).name("描画モード");
+            appearanceFolder.add(config, "maskAlpha", 0.0, 1.0, 0.05).name("背景マスク濃度");
+
+            gui.add(config, "vortexSize", 500, 5000, 100).name("ノイズの大きさ").onChange(() => particleSystem.changeForces());
+            gui.add(config, "velocityDamping", 0.9, 0.999, 0.001).name("速度の減衰");
+
+            const interactionFolder = gui.addFolder("Hand Interaction");
+            interactionFolder.add(config, "mouseForce", 0, 30, 10).name("斥力 (パー)");
+            interactionFolder.add(config, "spiralForce", 400, 2000, 10).name("引力 (ポイント)");
+            interactionFolder.add(config, "spiralRotation", 50, 1000, 50).name("回転力 (ポイント)");
+            interactionFolder.add(config, "handRadiusScale", 0.5, 10.0, 0.5).name("影響半径スケール");
+
+            const uiManager = new UIManager(stats, gui, false);
+
+            try {
+                const handTracker = new HandTracker();
+                await handTracker.initialize();
+                const particleSystem = new WebGLParticleSystem(document.getElementById("canvas"), config, handTracker, uiManager);
+                particleSystem.animate();
+            } catch (error) {
+                console.error("Initialization failed:", error);
+            }
+        });
+    </script>
+</body>
+</html>
