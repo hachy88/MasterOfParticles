@@ -3,7 +3,8 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>GPGPU Particles - Color Preserved Convergence</title>
+    <title>Master of Particles｜手をかざすと粒子が集まる・渦巻くインタラクティブアート</title>
+    <meta name="description" content="カメラに手をかざすだけ。手のひらに粒子が渦巻いて集まり、人差し指を立てると指先に収束します。インストール不要、ブラウザですぐ遊べます。">
     <script type="importmap">
     {
       "imports": {
@@ -18,11 +19,24 @@
         body { margin: 0; overflow: hidden; background-color: #000; }
         canvas { display: block; }
         #video { display: none; }
+        #guide { position: fixed; inset: auto 16px 16px 16px; z-index: 10; color: #e5e7eb; background: rgba(10,10,20,.72); border: 1px solid rgba(255,255,255,.18); border-radius: 14px; padding: 14px 18px; font-family: system-ui, sans-serif; line-height: 1.7; backdrop-filter: blur(6px); }
+        #guide h1 { font-size: 1.05rem; margin: 0 0 4px; }
+        #guide p { margin: 2px 0; font-size: .88rem; }
+        #guide .status { color: #93c5fd; }
+        #guide .error { color: #fca5a5; white-space: pre-line; }
     </style>
 </head>
 <body>
     <video id="video" autoplay playsinline></video>
     <canvas id="canvas"></canvas>
+    <div id="guide">
+        <h1>Master of Particles ― 手で粒子を操るおもちゃ</h1>
+        <p>✋ <b>手のひらをカメラに向ける</b>と、粒子が渦巻いて集まります。</p>
+        <p>☝️ <b>人差し指だけを立てる</b>と、粒子が指先に収束します。</p>
+        <p>カメラ映像はあなたのブラウザの中だけで処理され、外部に送信されることはありません。</p>
+        <p class="status" id="guideStatus">準備中… カメラの許可を求められたら「許可」を押してください（数秒〜十数秒かかります）。</p>
+        <p>細かい調整はキーボードの <b>H</b> キーで開けます。カメラのない端末では遊べません。</p>
+    </div>
     <script type="module">
         import Stats from "stats.js";
         import { GUI } from "lil-gui";
@@ -702,7 +716,7 @@
             const gui = new GUI();
             gui.add(config, "particleCount", 10000, 1000000, 10000).name("パーティクル数").onFinishChange(() => particleSystem.initParticles());
             
-            const appearanceFolder = gui.addFolder("Color & Brightness");
+            const appearanceFolder = gui.addFolder("色と明るさ");
             appearanceFolder.add(config, "particleAlpha", 0.01, 0.5, 0.01).name("光沢強度 (Alpha)");
             appearanceFolder.add(config, "pointSize", 1.0, 5.0, 1).name("パーティクル径");
             appearanceFolder.add(config, "blendMode", ["Additive", "AlphaBlend"]).name("描画モード");
@@ -711,10 +725,10 @@
             gui.add(config, "vortexSize", 500, 5000, 100).name("ノイズの大きさ").onChange(() => particleSystem.changeForces());
             gui.add(config, "velocityDamping", 0.9, 0.999, 0.001).name("速度の減衰");
 
-            const interactionFolder = gui.addFolder("Hand Interaction");
-            interactionFolder.add(config, "mouseForce", 0, 30, 10).name("斥力 (パー)");
-            interactionFolder.add(config, "spiralForce", 400, 2000, 10).name("引力 (ポイント)");
-            interactionFolder.add(config, "spiralRotation", 50, 1000, 50).name("回転力 (ポイント)");
+            const interactionFolder = gui.addFolder("手への反応");
+            interactionFolder.add(config, "mouseForce", 0, 30, 10).name("手のひらの斥力");
+            interactionFolder.add(config, "spiralForce", 400, 2000, 10).name("指先への引力");
+            interactionFolder.add(config, "spiralRotation", 50, 1000, 50).name("指先まわりの回転力");
             interactionFolder.add(config, "handRadiusScale", 0.5, 10.0, 0.5).name("影響半径スケール");
 
             const uiManager = new UIManager(stats, gui, false);
@@ -724,8 +738,12 @@
                 await handTracker.initialize();
                 const particleSystem = new WebGLParticleSystem(document.getElementById("canvas"), config, handTracker, uiManager);
                 particleSystem.animate();
+                document.getElementById("guideStatus").textContent = "準備OK！ カメラに手をかざしてみてください。";
             } catch (error) {
                 console.error("Initialization failed:", error);
+                const s = document.getElementById("guideStatus");
+                s.className = "error";
+                s.textContent = "起動できませんでした。\n・カメラの許可がブロックされている場合は、ブラウザの設定で許可してください\n・カメラ付きの端末と、最新版のChrome / Edge / Safari で開いてください\n・WebGL2に対応していない端末では動作しません";
             }
         });
     </script>

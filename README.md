@@ -1,4 +1,19 @@
-# MasterOfParticles
-カメラ画像で手の位置を認識し手のひらに重力空間を作ったり指先に収縮できたりします．
+# Master of Particles
 
- https://hachy88.github.io/MasterOfParticles/index.html
+カメラに手をかざすと、30万個の粒子が手に反応して渦巻いたり、指先に集まったりするインタラクティブアートです。
+
+## ▶ 遊ぶ（インストール不要）
+https://hachy88.github.io/MasterOfParticles/index.html
+
+## 遊び方
+- ✋ 手のひらをカメラに向ける → 粒子が手のひらに渦巻いて集まります
+- ☝️ 人差し指だけを立てる → 粒子が指先に収束します
+- キーボードの **H** キーで、粒子の数や色などの細かい調整が開きます
+
+## 必要なもの
+- カメラ付きのPCまたはスマートフォン
+- 最新版のChrome / Edge / Safari（WebGL2対応ブラウザ）
+- 開くとカメラの許可を求められます。映像はブラウザ内だけで処理され、外部に送信されません
+
+## 技術メモ
+WebGL2（GPGPU）+ MediaPipe Hand Landmarker で手の位置を認識しています。
