@@ -19,17 +19,24 @@
         body { margin: 0; overflow: hidden; background-color: #000; }
         canvas { display: block; }
         #video { display: none; }
-        #guide { position: fixed; inset: auto 16px 16px 16px; z-index: 10; color: #e5e7eb; background: rgba(10,10,20,.72); border: 1px solid rgba(255,255,255,.18); border-radius: 14px; padding: 14px 18px; font-family: system-ui, sans-serif; line-height: 1.7; backdrop-filter: blur(6px); }
-        #guide h1 { font-size: 1.05rem; margin: 0 0 4px; }
-        #guide p { margin: 2px 0; font-size: .88rem; }
+        #guide { position: fixed; left: 12px; bottom: 12px; z-index: 10; max-width: min(320px, calc(100vw - 24px)); color: #e5e7eb; background: rgba(10,10,20,.72); border: 1px solid rgba(255,255,255,.18); border-radius: 12px; padding: 10px 32px 10px 12px; font-family: system-ui, sans-serif; line-height: 1.55; backdrop-filter: blur(6px); }
+        #guide h1 { font-size: .92rem; margin: 0 0 2px; }
+        #guide p { margin: 2px 0; font-size: .8rem; }
         #guide .status { color: #93c5fd; }
         #guide .error { color: #fca5a5; white-space: pre-line; }
+        #guide.error-mode { max-width: min(480px, calc(100vw - 24px)); padding: 14px 16px; }
+        #guide.error-mode p { font-size: .9rem; }
+        #guideClose { position: absolute; top: 4px; right: 4px; width: 28px; height: 28px; border: 0; border-radius: 8px; background: transparent; color: #e5e7eb; font-size: 1rem; line-height: 1; cursor: pointer; }
+        #guideClose:hover, #guideClose:focus-visible { background: rgba(255,255,255,.14); }
+        #guideOpen { position: fixed; left: 12px; bottom: 12px; z-index: 10; width: 36px; height: 36px; border: 1px solid rgba(255,255,255,.25); border-radius: 50%; background: rgba(10,10,20,.72); color: #e5e7eb; font-size: 1rem; cursor: pointer; backdrop-filter: blur(6px); }
+        .lil-gui { --width: 200px; max-width: 60vw; }
     </style>
 </head>
 <body>
     <video id="video" autoplay playsinline></video>
     <canvas id="canvas"></canvas>
     <div id="guide">
+        <button id="guideClose" type="button" aria-label="案内を閉じる">×</button>
         <h1>Master of Particles ― 手で粒子を操るおもちゃ</h1>
         <p>✋ <b>手のひらをカメラに向ける</b>と、粒子が渦巻いて集まります。</p>
         <p>☝️ <b>人差し指だけを立てる</b>と、粒子が指先に収束します。</p>
@@ -37,6 +44,7 @@
         <p class="status" id="guideStatus">準備中… カメラの許可を求められたら「許可」を押してください（数秒〜十数秒かかります）。</p>
         <p>細かい調整はキーボードの <b>H</b> キーで開けます。カメラのない端末では遊べません。</p>
     </div>
+    <button id="guideOpen" type="button" aria-label="案内を開く" hidden>?</button>
     <script type="module">
         import Stats from "stats.js";
         import { GUI } from "lil-gui";
@@ -362,7 +370,11 @@
 
                 this.initWebGL();
                 this.handleResize();
-                window.addEventListener("resize", () => this.handleResize());
+                let resizeTimer = 0;
+                window.addEventListener("resize", () => {
+                    clearTimeout(resizeTimer);
+                    resizeTimer = setTimeout(() => this.handleResize(), 150);
+                });
                 setInterval(() => this.updateTargetColor(), this.config.colorUpdateInterval);
             }
 
@@ -448,14 +460,11 @@
                 }
 
                 const positions = new Float32Array(count * 2);
-                const velocities = new Float32Array(count * 2);
                 const randoms = new Float32Array(count);
 
                 for (let i = 0; i < count; i++) {
                     positions[i * 2] = Math.random() * (this.width || 1000);
                     positions[i * 2 + 1] = Math.random() * (this.height || 1000);
-                    velocities[i * 2] = 0; 
-                    velocities[i * 2 + 1] = 0;
                     randoms[i] = (Math.random() * 0.2 + 0.9) * this.config.forceMultiplier;
                 }
 
@@ -467,11 +476,15 @@
                 gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.rnd);
                 gl.bufferData(gl.ARRAY_BUFFER, randoms, gl.STATIC_DRAW);
 
+                // pos[1]/vel[1] は初回フレームのTransformFeedbackで書かれるため確保のみ。
+                // vel[0] のゼロ初期化もサイズ指定のみで済む（WebGL仕様でゼロ埋め）。
+                gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.pos[0]);
+                gl.bufferData(gl.ARRAY_BUFFER, positions, gl.DYNAMIC_DRAW);
+                gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.pos[1]);
+                gl.bufferData(gl.ARRAY_BUFFER, positions.byteLength, gl.DYNAMIC_DRAW);
                 for (let i = 0; i < 2; i++) {
-                    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.pos[i]);
-                    gl.bufferData(gl.ARRAY_BUFFER, positions, gl.DYNAMIC_DRAW);
                     gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.vel[i]);
-                    gl.bufferData(gl.ARRAY_BUFFER, velocities, gl.DYNAMIC_DRAW);
+                    gl.bufferData(gl.ARRAY_BUFFER, positions.byteLength, gl.DYNAMIC_DRAW);
                 }
                 gl.bindBuffer(gl.ARRAY_BUFFER, null);
 
@@ -532,7 +545,8 @@
             }
 
             handleResize() {
-                const dpr = window.devicePixelRatio || 1;
+                const dpr = Math.min(window.devicePixelRatio || 1, 2);
+                this.dpr = dpr;
                 this.width = window.innerWidth * dpr; 
                 this.height = window.innerHeight * dpr;
                 this.canvas.width = this.width; 
@@ -566,7 +580,7 @@
                 const createRandom = () => (this.noiseSeed += 0.0001);
                 const noiseX = createNoise2D(createRandom); 
                 const noiseY = createNoise2D(createRandom);
-                const scale = 4 / ((window.devicePixelRatio || 1) * this.config.vortexSize);
+                const scale = 4 / ((this.dpr || 1) * this.config.vortexSize);
                 const fData = this.forceData;
                 const h = this.forceMapHeight;
                 const w = this.forceMapWidth;
@@ -713,34 +727,50 @@
                 maskAlpha: 0.4
             };
 
-            const gui = new GUI();
-            gui.add(config, "particleCount", 10000, 1000000, 10000).name("パーティクル数").onFinishChange(() => particleSystem.initParticles());
+            let particleSystem = null;
+            const gui = new GUI({ width: 200 });
+            gui.add(config, "particleCount", 10000, 1000000, 10000).name("パーティクル数").onFinishChange(() => { if (particleSystem) particleSystem.initParticles(); });
             
             const appearanceFolder = gui.addFolder("色と明るさ");
             appearanceFolder.add(config, "particleAlpha", 0.01, 0.5, 0.01).name("光沢強度 (Alpha)");
-            appearanceFolder.add(config, "pointSize", 1.0, 5.0, 1).name("パーティクル径");
+            appearanceFolder.add(config, "pointSize", 1.0, 5.0, 0.1).name("パーティクル径");
             appearanceFolder.add(config, "blendMode", ["Additive", "AlphaBlend"]).name("描画モード");
-            appearanceFolder.add(config, "maskAlpha", 0.0, 1.0, 0.05).name("背景マスク濃度");
+            appearanceFolder.add(config, "maskAlpha", 0.0, 1.0, 0.01).name("背景マスク濃度");
 
-            gui.add(config, "vortexSize", 500, 5000, 100).name("ノイズの大きさ").onChange(() => particleSystem.changeForces());
+            gui.add(config, "vortexSize", 500, 5000, 100).name("ノイズの大きさ").onFinishChange(() => { if (particleSystem) particleSystem.changeForces(); });
             gui.add(config, "velocityDamping", 0.9, 0.999, 0.001).name("速度の減衰");
 
             const interactionFolder = gui.addFolder("手への反応");
-            interactionFolder.add(config, "mouseForce", 0, 30, 10).name("手のひらの斥力");
+            interactionFolder.add(config, "mouseForce", 0, 30, 0.5).name("手のひらの斥力");
             interactionFolder.add(config, "spiralForce", 400, 2000, 10).name("指先への引力");
             interactionFolder.add(config, "spiralRotation", 50, 1000, 50).name("指先まわりの回転力");
-            interactionFolder.add(config, "handRadiusScale", 0.5, 10.0, 0.5).name("影響半径スケール");
+            interactionFolder.add(config, "handRadiusScale", 0.5, 10.0, 0.1).name("影響半径スケール");
+
+            appearanceFolder.close();
+            interactionFolder.close();
+
+            const guide = document.getElementById("guide");
+            const guideOpen = document.getElementById("guideOpen");
+            let guideTimer = 0;
+            const minimizeGuide = () => { guide.hidden = true; guideOpen.hidden = false; };
+            document.getElementById("guideClose").addEventListener("click", () => { clearTimeout(guideTimer); minimizeGuide(); });
+            guideOpen.addEventListener("click", () => { guide.hidden = false; guideOpen.hidden = true; });
 
             const uiManager = new UIManager(stats, gui, false);
 
             try {
                 const handTracker = new HandTracker();
                 await handTracker.initialize();
-                const particleSystem = new WebGLParticleSystem(document.getElementById("canvas"), config, handTracker, uiManager);
+                particleSystem = new WebGLParticleSystem(document.getElementById("canvas"), config, handTracker, uiManager);
                 particleSystem.animate();
                 document.getElementById("guideStatus").textContent = "準備OK！ カメラに手をかざしてみてください。";
+                guideTimer = setTimeout(minimizeGuide, 4000);
             } catch (error) {
                 console.error("Initialization failed:", error);
+                clearTimeout(guideTimer);
+                guide.hidden = false;
+                guideOpen.hidden = true;
+                guide.classList.add("error-mode");
                 const s = document.getElementById("guideStatus");
                 s.className = "error";
                 s.textContent = "起動できませんでした。\n・カメラの許可がブロックされている場合は、ブラウザの設定で許可してください\n・カメラ付きの端末と、最新版のChrome / Edge / Safari で開いてください\n・WebGL2に対応していない端末では動作しません";
