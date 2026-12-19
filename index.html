@@ -729,22 +729,22 @@
 
             let particleSystem = null;
             const gui = new GUI({ width: 200 });
-            gui.add(config, "particleCount", 10000, 1000000, 10000).name("パーティクル数").onFinishChange(() => { if (particleSystem) particleSystem.initParticles(); });
+            gui.add(config, "particleCount", 10000, 1000000, 10000).name("パーティクル数").onFinishChange(() => { setTimeout(() => { if (particleSystem) particleSystem.initParticles(); }, 0); });
             
             const appearanceFolder = gui.addFolder("色と明るさ");
             appearanceFolder.add(config, "particleAlpha", 0.01, 0.5, 0.01).name("光沢強度 (Alpha)");
-            appearanceFolder.add(config, "pointSize", 1.0, 5.0, 0.1).name("パーティクル径");
+            appearanceFolder.add(config, "pointSize", 1.0, 5.0, 1).name("パーティクル径");
             appearanceFolder.add(config, "blendMode", ["Additive", "AlphaBlend"]).name("描画モード");
-            appearanceFolder.add(config, "maskAlpha", 0.0, 1.0, 0.01).name("背景マスク濃度");
+            appearanceFolder.add(config, "maskAlpha", 0.0, 1.0, 0.1).name("背景マスク濃度");
 
-            gui.add(config, "vortexSize", 500, 5000, 100).name("ノイズの大きさ").onFinishChange(() => { if (particleSystem) particleSystem.changeForces(); });
+            gui.add(config, "vortexSize", 500, 5000, 100).name("ノイズの大きさ").onFinishChange(() => { setTimeout(() => { if (particleSystem) particleSystem.changeForces(); }, 0); });
             gui.add(config, "velocityDamping", 0.9, 0.999, 0.001).name("速度の減衰");
 
             const interactionFolder = gui.addFolder("手への反応");
-            interactionFolder.add(config, "mouseForce", 0, 30, 0.5).name("手のひらの斥力");
-            interactionFolder.add(config, "spiralForce", 400, 2000, 10).name("指先への引力");
+            interactionFolder.add(config, "mouseForce", 0, 30, 10).name("手のひらの斥力");
+            interactionFolder.add(config, "spiralForce", 400, 2000, 100).name("指先への引力");
             interactionFolder.add(config, "spiralRotation", 50, 1000, 50).name("指先まわりの回転力");
-            interactionFolder.add(config, "handRadiusScale", 0.5, 10.0, 0.1).name("影響半径スケール");
+            interactionFolder.add(config, "handRadiusScale", 0.5, 10.0, 0.5).name("影響半径スケール");
 
             appearanceFolder.close();
             interactionFolder.close();
